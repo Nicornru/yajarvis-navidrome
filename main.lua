@@ -53,6 +53,7 @@ local state = {
   consecutive_errors = 0,
   error = "",
   liked_ids = {},
+  current_speaker = nil,
 }
 
 local function is_playing()
@@ -71,30 +72,76 @@ local function shuffle_list(list)
   end
 end
 
-local function auth_query()
-  local salt = cfg.salt
-  local token = jarvis.md5(cfg.pass .. salt)
-  return "u=" .. jarvis.urlencode(cfg.user)
+local function default_creds()
+  return { url = cfg.url, username = cfg.user, password = cfg.pass, salt = cfg.salt }
+end
+
+local bind_cache = nil
+local seen_cache = nil
+
+local function load_bindings()
+  if bind_cache == nil then
+    local ok, v = pcall(jarvis.store.get, "bindings")
+    bind_cache = (ok and type(v) == "table") and v or {}
+  end
+  return bind_cache
+end
+
+local function save_bindings(b)
+  bind_cache = b
+  jarvis.store.set("bindings", b)
+end
+
+local function load_seen()
+  if seen_cache == nil then
+    local ok, v = pcall(jarvis.store.get, "seen_speakers")
+    seen_cache = (ok and type(v) == "table") and v or {}
+  end
+  return seen_cache
+end
+
+local function save_seen(s)
+  seen_cache = s
+  jarvis.store.set("seen_speakers", s)
+end
+
+local function active_creds()
+  local sid = state.current_speaker
+  if sid ~= nil and sid ~= "" then
+    local b = load_bindings()[sid]
+    if type(b) == "table" and trim(b.username) ~= "" then
+      return { url = cfg.url, username = trim(b.username), password = tostring(b.password or ""), salt = cfg.salt }
+    end
+  end
+  return default_creds()
+end
+
+local function auth_query(creds)
+  creds = creds or active_creds()
+  local salt = creds.salt or cfg.salt
+  local token = jarvis.md5(tostring(creds.password or "") .. salt)
+  return "u=" .. jarvis.urlencode(creds.username or "")
     .. "&t=" .. token
     .. "&s=" .. salt
     .. "&v=1.16.1&c=YaJarvis&f=json"
 end
 
 local function art_url(id)
-  return cfg.url .. "/rest/getCoverArt?" .. auth_query()
+  return cfg.url .. "/rest/getCoverArt?" .. auth_query(default_creds())
     .. "&id=" .. jarvis.urlencode(id)
 end
 
 local function stream_url(id)
-  return cfg.url .. "/rest/stream?" .. auth_query()
+  return cfg.url .. "/rest/stream?" .. auth_query(default_creds())
     .. "&id=" .. jarvis.urlencode(id)
     .. "&format=mp3&maxBitRate=" .. cfg.max_bitrate
 end
 
-local function api(path, params)
-  if cfg.url == "" then error("Не настроен адрес Navidrome") end
-  if cfg.user == "" then error("Не настроен логин Navidrome") end
-  local url = cfg.url .. "/rest/" .. path .. "?" .. auth_query()
+local function api(path, params, creds)
+  creds = creds or active_creds()
+  if (creds.url or "") == "" then error("Не настроен адрес Navidrome") end
+  if (creds.username or "") == "" then error("Не настроен логин Navidrome") end
+  local url = creds.url .. "/rest/" .. path .. "?" .. auth_query(creds)
   if params and params ~= "" then url = url .. "&" .. params end
   local ok, res = pcall(jarvis.fetch, url, {
     method = "GET",
@@ -152,30 +199,30 @@ local function map_tracks(raw)
 end
 
 local function api_random(size)
-  local root = api("getRandomSongs", "size=" .. tostring(size or 50))
+  local root = api("getRandomSongs", "size=" .. tostring(size or 50), default_creds())
   return map_tracks(root.randomSongs and root.randomSongs.song)
 end
 
 local function api_search(query, limit)
   local root = api("search3", "query=" .. jarvis.urlencode(query)
-    .. "&songCount=" .. tostring(limit or 20) .. "&albumCount=0&artistCount=0")
+    .. "&songCount=" .. tostring(limit or 20) .. "&albumCount=0&artistCount=0", default_creds())
   return map_tracks(root.searchResult3 and root.searchResult3.song)
 end
 
 local function api_song(id)
-  local root = api("getSong", "id=" .. jarvis.urlencode(id))
+  local root = api("getSong", "id=" .. jarvis.urlencode(id), default_creds())
   local tracks = map_tracks(root.song)
   if #tracks == 0 then error("Трек не найден в Navidrome") end
   return tracks[1]
 end
 
 local function api_similar(id, count)
-  local root = api("getSimilarSongs", "id=" .. jarvis.urlencode(id) .. "&count=" .. tostring(count or 10))
+  local root = api("getSimilarSongs", "id=" .. jarvis.urlencode(id) .. "&count=" .. tostring(count or 10), default_creds())
   return map_tracks(root.similarSongs and root.similarSongs.song)
 end
 
 local function api_playlists()
-  local root = api("getPlaylists", "")
+  local root = api("getPlaylists", "", active_creds())
   local out = {}
   for _, p in ipairs(as_list(root.playlists and root.playlists.playlist)) do
     if type(p) == "table" and p.id ~= nil then
@@ -192,7 +239,7 @@ local function api_playlists()
 end
 
 local function api_playlist(id)
-  local root = api("getPlaylist", "id=" .. jarvis.urlencode(id))
+  local root = api("getPlaylist", "id=" .. jarvis.urlencode(id), active_creds())
   local pl = type(root.playlist) == "table" and root.playlist or {}
   return {
     id = tostring(pl.id or id),
@@ -202,7 +249,7 @@ local function api_playlist(id)
 end
 
 local function api_album(id)
-  local root = api("getAlbum", "id=" .. jarvis.urlencode(id))
+  local root = api("getAlbum", "id=" .. jarvis.urlencode(id), default_creds())
   local al = type(root.album) == "table" and root.album or {}
   return {
     title = tostring(al.name or ""),
@@ -364,6 +411,106 @@ local function apply_settings(s)
       halt(false)
     end
   end
+end
+
+function on_event(ev)
+  if type(ev) ~= "table" then return end
+  if ev.type == "dialog.speaker" then
+    local sp = ev.speaker
+    if type(sp) == "table" and sp.confident == true and sp.id ~= nil and tostring(sp.id) ~= "" then
+      local id = tostring(sp.id)
+      state.current_speaker = id
+      local seen = load_seen()
+      local name = trim(sp.name)
+      if name == "" then name = id end
+      if seen[id] ~= name then
+        seen[id] = name
+        save_seen(seen)
+      end
+    else
+      state.current_speaker = nil
+    end
+  elseif ev.type == "dialog.ended" then
+    state.current_speaker = nil
+  end
+end
+
+local pending_bind = {}
+
+local function speaker_text(id, seen)
+  local name = seen and seen[id]
+  if name and name ~= "" then return tostring(name) .. " (" .. tostring(id) .. ")" end
+  return tostring(id)
+end
+
+local function ask_bind_speaker()
+  local seen = load_seen()
+  local opts = {}
+  for id in pairs(seen) do
+    opts[#opts + 1] = { value = tostring(id), label = speaker_text(id, seen) }
+  end
+  table.sort(opts, function(a, b) return a.value < b.value end)
+  if #opts == 0 then
+    return { message = "Пока не слышно ни одного голоса. Скажите что-нибудь Джарвису и повторите." }
+  end
+  pending_bind = {}
+  return { prompt = { step = "speaker", type = "select", label = "Кто это говорит?", options = opts } }
+end
+
+function panel_action(req)
+  req = type(req) == "table" and req or {}
+  local action = trim(req.action)
+  local step = trim(req.step)
+  local value = tostring(req.value or "")
+  if action == "bind_user" then
+    if step == "" then
+      return ask_bind_speaker()
+    elseif step == "speaker" then
+      if trim(value) == "" then return ask_bind_speaker() end
+      pending_bind = { speaker = trim(value) }
+      return { prompt = { step = "login", type = "text", label = "Логин Navidrome" } }
+    elseif step == "login" then
+      if not pending_bind.speaker then return ask_bind_speaker() end
+      if trim(value) == "" then
+        return { prompt = { step = "login", type = "text", label = "Логин Navidrome" } }
+      end
+      pending_bind.login = trim(value)
+      return { prompt = { step = "password", type = "password", label = "Пароль Navidrome" } }
+    elseif step == "password" then
+      if not pending_bind.speaker or pending_bind.login == nil then return ask_bind_speaker() end
+      if value == "" then
+        return { prompt = { step = "password", type = "password", label = "Пароль Navidrome" } }
+      end
+      local sid, login = pending_bind.speaker, pending_bind.login
+      pending_bind = {}
+      local bindings = load_bindings()
+      bindings[sid] = { username = login, password = value }
+      save_bindings(bindings)
+      return { message = "Пользователь " .. sid .. " привязан к аккаунту " .. login .. "." }
+    end
+  elseif action == "unbind_user" then
+    if step == "" then
+      local bindings = load_bindings()
+      local seen = load_seen()
+      local opts = {}
+      for sid, b in pairs(bindings) do
+        if type(b) == "table" then
+          opts[#opts + 1] = { value = tostring(sid), label = speaker_text(sid, seen) .. " — " .. tostring(b.username or "") }
+        end
+      end
+      table.sort(opts, function(a, b) return a.value < b.value end)
+      if #opts == 0 then return { message = "Нет привязанных пользователей." } end
+      return { prompt = { step = "binding", type = "select", label = "Кого отвязать?", options = opts } }
+    elseif step == "binding" then
+      local sid = trim(value)
+      local bindings = load_bindings()
+      if sid == "" or bindings[sid] == nil then return { message = "Привязка не найдена." } end
+      bindings[sid] = nil
+      save_bindings(bindings)
+      return { message = "Пользователь " .. sid .. " отвязан." }
+    end
+  end
+  return { message = "Неизвестное действие" }
 end
 
 local function start_track(track, start_sec)
@@ -786,7 +933,7 @@ function music(req)
     if id == "" then id = state.track.ID end
     if id == "" then error("Нет активного трека") end
     local liked = op == "like"
-    api(liked and "star" or "unstar", "id=" .. jarvis.urlencode(id))
+    api(liked and "star" or "unstar", "id=" .. jarvis.urlencode(id), active_creds())
     state.liked_ids[id] = liked or nil
     return ok_reply({ id = id, liked = liked })
   elseif op == "radio" then
@@ -909,6 +1056,11 @@ return {
   stop = stop,
   volume = volume,
   music = music,
+  on_event = on_event,
+  panel_action = panel_action,
+  active_creds = active_creds,
+  auth_query = auth_query,
+  api = api,
   pick_wave_playlist = pick_wave_playlist,
   refill_similar = refill_similar,
   tools = {

@@ -1,7 +1,7 @@
 {
   "id": "navidrome",
   "name": "Navidrome",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Музыка из вашей библиотеки Navidrome (Subsonic API). «Включи музыку» — случайные треки, «включи <исполнитель или трек>» — поиск по библиотеке.",
   "kind": "lua",
   "main": "main.lua",
@@ -16,22 +16,34 @@
     "network",
     "storage",
     "timers",
-    "tools"
+    "tools",
+    "events"
   ],
   "network_allow": [
-    "192.168.1.53",
-    "http://192.168.1.53:4533"
+    "192.168.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12"
   ],
-  "author": "local",
+  "author": "Nicornru",
   "min_core": "0.11.3",
+  "actions": [
+    {
+      "id": "bind_user",
+      "label": "Привязать пользователя"
+    },
+    {
+      "id": "unbind_user",
+      "label": "Отвязать"
+    }
+  ],
   "settings": [
     {
       "key": "url",
       "label": "Адрес Navidrome",
       "type": "text",
-      "default": "http://192.168.1.53:4533",
+      "default": "",
       "required": true,
-      "hint": "Например, http://192.168.1.53:4533"
+      "hint": "Например, http://192.168.1.50:4533 (только IP-адрес, DNS-имена не поддерживаются)"
     },
     {
       "key": "username",

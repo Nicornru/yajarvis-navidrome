@@ -166,6 +166,7 @@ local DEFAULT_SETTINGS = {
 
 local audio_calls = {}
 local audio_state = { generation = 0, playing = false, pos = 0, dur = 0 }
+local store_data = {}
 
 local function urlencode(s)
   return (tostring(s):gsub("[^%w%-%._~]", function(c)
@@ -195,6 +196,21 @@ jarvis = {
     every = function(ms, fn)
       jarvis.timer_fn = fn
       return 1
+    end,
+  },
+  store = {
+    get = function(k)
+      if store_data[k] == nil then return nil end
+      return json_decode(store_data[k])
+    end,
+    set = function(k, v)
+      if v == nil then store_data[k] = nil else store_data[k] = json_encode(v) end
+    end,
+    keys = function()
+      local out = {}
+      for k in pairs(store_data) do out[#out + 1] = k end
+      table.sort(out)
+      return out
     end,
   },
   audio = {
@@ -253,13 +269,17 @@ local function fresh(extra_settings)
   jarvis.logs = {}
   audio_calls = {}
   audio_state = { generation = 0, playing = false, pos = 0, dur = 0 }
+  store_data = {}
+  jarvis.on_event_handler = nil
   mock_playlists_raw = playlists_raw
   mock_similar_raw = similar_raw
   local s = {}
   for k, v in pairs(DEFAULT_SETTINGS) do s[k] = v end
   for k, v in pairs(extra_settings or {}) do s[k] = v end
   jarvis.settings = s
-  return dofile(plugin_dir .. "/main.lua")
+  local plugin = dofile(plugin_dir .. "/main.lua")
+  jarvis.on_event_handler = plugin.on_event
+  return plugin
 end
 
 local function fetch_urls(pattern)
@@ -809,6 +829,159 @@ test("next без текущего трека при radio=true → getSimilarSo
   assert(#fetch_urls("/rest/getSimilarSongs?") == 0, "getSimilarSongs не должен вызываться без текущего трека")
   local rand = fetch_urls("/rest/getRandomSongs?")
   assert(#rand == 1, "ожидался getRandomSongs, было " .. tostring(#rand))
+end)
+
+-- Task 1 (1.1.0): мультиаккаунт по голосу ------------------------------------
+
+section("Task 1 1.1.0: dialog.speaker и активные креды")
+
+local function seed_bindings(map)
+  jarvis.store.set("bindings", map)
+end
+
+local function last_url(pattern)
+  local urls = fetch_urls(pattern)
+  return urls[#urls]
+end
+
+test("speaker_event_sets_current", function()
+  local plugin = fresh()
+  seed_bindings({ vp1 = { username = "alice", password = "pw" } })
+  plugin.init()
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Алиса", confident = true } })
+  plugin.music({ op = "play_id", args = { id = "tr-001" } })
+  plugin.music({ op = "like" })
+  local url = last_url("/rest/star?") or ""
+  assert(url:find("u=alice", 1, true), "star должен идти под alice: " .. url)
+  assert(not url:find("u=tester", 1, true), "star не должен идти под дефолтом: " .. url)
+end)
+
+test("speaker_fallback_default", function()
+  local plugin = fresh()
+  seed_bindings({ vp1 = { username = "alice", password = "pw" } })
+  plugin.init()
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker" })
+  plugin.music({ op = "play_id", args = { id = "tr-001" } })
+  plugin.music({ op = "like" })
+  local url = last_url("/rest/star?") or ""
+  assert(url:find("u=tester", 1, true), "star без speaker должен идти под tester: " .. url)
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Алиса", confident = false } })
+  plugin.music({ op = "like" })
+  url = last_url("/rest/star?") or ""
+  assert(url:find("u=tester", 1, true), "star при confident=false должен идти под tester: " .. url)
+end)
+
+test("dialog_ended_resets", function()
+  local plugin = fresh()
+  seed_bindings({ vp1 = { username = "alice", password = "pw" } })
+  plugin.init()
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Алиса", confident = true } })
+  plugin.music({ op = "play_id", args = { id = "tr-001" } })
+  plugin.music({ op = "like" })
+  local first = last_url("/rest/star?") or ""
+  assert(first:find("u=alice", 1, true), "первый star должен идти под alice: " .. first)
+  jarvis.on_event_handler({ type = "dialog.ended" })
+  plugin.music({ op = "like" })
+  local stars = fetch_urls("/rest/star?")
+  local last = stars[#stars] or ""
+  assert(#stars == 2, "ожидалось 2 star, было " .. tostring(#stars))
+  assert(last:find("u=tester", 1, true), "после dialog.ended star должен идти под tester: " .. last)
+end)
+
+test("bind_wizard_stores_binding", function()
+  local plugin = fresh()
+  plugin.init()
+  assert(type(plugin.panel_action) == "function", "panel_action не экспортирован")
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Вася", confident = true } })
+  local r = plugin.panel_action({ action = "bind_user", step = "", value = "" })
+  assert(type(r) == "table" and type(r.prompt) == "table", "ожидался prompt на первом шаге")
+  assert(r.prompt.step == "speaker" and r.prompt.type == "select", "ожидался select спикера")
+  local has_vp1 = false
+  for _, o in ipairs(r.prompt.options or {}) do
+    if o.value == "vp1" and tostring(o.label):find("Вася", 1, true) then has_vp1 = true end
+  end
+  assert(has_vp1, "в options нет vp1 с именем Васи")
+  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "vp1" })
+  assert(r.prompt and r.prompt.step == "login" and r.prompt.type == "text", "ожидался prompt логина")
+  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "alice" })
+  assert(r.prompt and r.prompt.step == "password" and r.prompt.type == "password", "ожидался prompt пароля")
+  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "pw" })
+  assert(type(r) == "table" and r.message and not r.prompt, "ожидалось финальное сообщение")
+  local b = jarvis.store.get("bindings")
+  assert(type(b) == "table" and type(b.vp1) == "table", "bindings.vp1 не сохранён")
+  assert(b.vp1.username == "alice" and b.vp1.password == "pw", "bindings.vp1 неверен")
+end)
+
+test("unbind_removes_binding", function()
+  local plugin = fresh()
+  seed_bindings({ vp1 = { username = "alice", password = "pw" } })
+  plugin.init()
+  assert(type(plugin.panel_action) == "function", "panel_action не экспортирован")
+  local r = plugin.panel_action({ action = "unbind_user", step = "", value = "" })
+  assert(r.prompt and r.prompt.type == "select", "ожидался select привязок")
+  local has = false
+  for _, o in ipairs(r.prompt.options or {}) do if o.value == "vp1" then has = true end end
+  assert(has, "в options нет vp1")
+  r = plugin.panel_action({ action = "unbind_user", step = r.prompt.step, value = "vp1" })
+  assert(type(r) == "table" and r.message, "ожидалось сообщение")
+  local b = jarvis.store.get("bindings") or {}
+  assert(b.vp1 == nil, "привязка vp1 не удалена")
+end)
+
+test("seen_speaker_recorded", function()
+  local plugin = fresh()
+  plugin.init()
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Вася", confident = true } })
+  local seen = jarvis.store.get("seen_speakers")
+  assert(type(seen) == "table" and seen.vp1 == "Вася", "seen_speakers.vp1 = " .. tostring(seen and seen.vp1))
+end)
+
+test("speaker_creds_split: плейлисты под спикером, поиск под дефолтом", function()
+  local plugin = fresh()
+  seed_bindings({ vp1 = { username = "alice", password = "pw" } })
+  plugin.init()
+  assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
+  jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Алиса", confident = true } })
+  plugin.music({ op = "library" })
+  local pl = last_url("/rest/getPlaylists?") or ""
+  assert(pl:find("u=alice", 1, true), "getPlaylists должен идти под alice: " .. pl)
+  plugin.music({ op = "search", args = { query = "Northern" } })
+  local sr = last_url("/rest/search3?") or ""
+  assert(sr:find("u=tester", 1, true), "search3 должен идти под дефолтом: " .. sr)
+  local st = audio_calls[1] and audio_calls[1].url or ""
+  plugin.music({ op = "play", args = { query = "Northern" } })
+  st = audio_calls[#audio_calls] and audio_calls[#audio_calls].url or ""
+  assert(st:find("u=tester", 1, true), "stream должен идти под дефолтом: " .. st)
+end)
+
+section("Task 1 1.1.0: публичный манифест")
+
+test("plugin.json 1.1.0: events, actions, CIDR, пустой url, автор, без старого IP", function()
+  local f = assert(io.open(plugin_dir .. "/plugin.json", "rb"))
+  local raw = f:read("a")
+  f:close()
+  local m = json_decode(raw)
+  assert(m.version == "1.1.0", "version = " .. tostring(m.version))
+  assert(m.author == "Nicornru", "author = " .. tostring(m.author))
+  assert(m.min_core == "0.11.3", "min_core = " .. tostring(m.min_core))
+  assert(contains(m.permissions or {}, "events"), "permissions без events")
+  local acts = {}
+  for _, a in ipairs(m.actions or {}) do acts[a.id] = a.label end
+  assert(acts.bind_user == "Привязать пользователя", "action bind_user: " .. tostring(acts.bind_user))
+  assert(acts.unbind_user == "Отвязать", "action unbind_user: " .. tostring(acts.unbind_user))
+  for _, cidr in ipairs({ "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12" }) do
+    assert(contains(m.network_allow or {}, cidr), "network_allow без " .. cidr)
+  end
+  local url_set = nil
+  for _, s in ipairs(m.settings or {}) do if s.key == "url" then url_set = s end end
+  assert(url_set and url_set.default == "", "setting url default не пустой")
+  local old_ip = "192.168.1." .. "53"
+  assert(not raw:find(old_ip, 1, true), "в plugin.json остался старый IP")
 end)
 
 -- Runner --------------------------------------------------------------------
