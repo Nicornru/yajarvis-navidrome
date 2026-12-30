@@ -28,11 +28,11 @@
   "min_core": "0.11.3",
   "actions": [
     {
-      "id": "bind_user",
+      "id": "bind-user",
       "label": "Привязать пользователя"
     },
     {
-      "id": "unbind_user",
+      "id": "unbind-user",
       "label": "Отвязать"
     }
   ],

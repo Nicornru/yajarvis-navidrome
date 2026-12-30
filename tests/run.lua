@@ -897,7 +897,7 @@ test("bind_wizard_stores_binding", function()
   assert(type(plugin.panel_action) == "function", "panel_action не экспортирован")
   assert(type(jarvis.on_event_handler) == "function", "on_event не экспортирован")
   jarvis.on_event_handler({ type = "dialog.speaker", speaker = { id = "vp1", name = "Вася", confident = true } })
-  local r = plugin.panel_action({ action = "bind_user", step = "", value = "" })
+  local r = plugin.panel_action({ action = "bind-user", step = "", value = "" })
   assert(type(r) == "table" and type(r.prompt) == "table", "ожидался prompt на первом шаге")
   assert(r.prompt.step == "speaker" and r.prompt.type == "select", "ожидался select спикера")
   local has_vp1 = false
@@ -905,11 +905,11 @@ test("bind_wizard_stores_binding", function()
     if o.value == "vp1" and tostring(o.label):find("Вася", 1, true) then has_vp1 = true end
   end
   assert(has_vp1, "в options нет vp1 с именем Васи")
-  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "vp1" })
+  r = plugin.panel_action({ action = "bind-user", step = r.prompt.step, value = "vp1" })
   assert(r.prompt and r.prompt.step == "login" and r.prompt.type == "text", "ожидался prompt логина")
-  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "alice" })
+  r = plugin.panel_action({ action = "bind-user", step = r.prompt.step, value = "alice" })
   assert(r.prompt and r.prompt.step == "password" and r.prompt.type == "password", "ожидался prompt пароля")
-  r = plugin.panel_action({ action = "bind_user", step = r.prompt.step, value = "pw" })
+  r = plugin.panel_action({ action = "bind-user", step = r.prompt.step, value = "pw" })
   assert(type(r) == "table" and r.message and not r.prompt, "ожидалось финальное сообщение")
   local b = jarvis.store.get("bindings")
   assert(type(b) == "table" and type(b.vp1) == "table", "bindings.vp1 не сохранён")
@@ -921,12 +921,12 @@ test("unbind_removes_binding", function()
   seed_bindings({ vp1 = { username = "alice", password = "pw" } })
   plugin.init()
   assert(type(plugin.panel_action) == "function", "panel_action не экспортирован")
-  local r = plugin.panel_action({ action = "unbind_user", step = "", value = "" })
+  local r = plugin.panel_action({ action = "unbind-user", step = "", value = "" })
   assert(r.prompt and r.prompt.type == "select", "ожидался select привязок")
   local has = false
   for _, o in ipairs(r.prompt.options or {}) do if o.value == "vp1" then has = true end end
   assert(has, "в options нет vp1")
-  r = plugin.panel_action({ action = "unbind_user", step = r.prompt.step, value = "vp1" })
+  r = plugin.panel_action({ action = "unbind-user", step = r.prompt.step, value = "vp1" })
   assert(type(r) == "table" and r.message, "ожидалось сообщение")
   local b = jarvis.store.get("bindings") or {}
   assert(b.vp1 == nil, "привязка vp1 не удалена")
@@ -972,8 +972,9 @@ test("plugin.json 1.1.0: events, actions, CIDR, пустой url, автор, б
   assert(contains(m.permissions or {}, "events"), "permissions без events")
   local acts = {}
   for _, a in ipairs(m.actions or {}) do acts[a.id] = a.label end
-  assert(acts.bind_user == "Привязать пользователя", "action bind_user: " .. tostring(acts.bind_user))
-  assert(acts.unbind_user == "Отвязать", "action unbind_user: " .. tostring(acts.unbind_user))
+  assert(acts["bind-user"] == "Привязать пользователя", "action bind-user: " .. tostring(acts["bind-user"]))
+  assert(acts["unbind-user"] == "Отвязать", "action unbind-user: " .. tostring(acts["unbind-user"]))
+  assert(acts.bind_user == nil and acts.unbind_user == nil, "в actions остались underscore-id")
   for _, cidr in ipairs({ "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12" }) do
     assert(contains(m.network_allow or {}, cidr), "network_allow без " .. cidr)
   end

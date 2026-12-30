@@ -462,7 +462,7 @@ function panel_action(req)
   local action = trim(req.action)
   local step = trim(req.step)
   local value = tostring(req.value or "")
-  if action == "bind_user" then
+  if action == "bind-user" or action == "bind_user" then
     if step == "" then
       return ask_bind_speaker()
     elseif step == "speaker" then
@@ -488,7 +488,7 @@ function panel_action(req)
       save_bindings(bindings)
       return { message = "Пользователь " .. sid .. " привязан к аккаунту " .. login .. "." }
     end
-  elseif action == "unbind_user" then
+  elseif action == "unbind-user" or action == "unbind_user" then
     if step == "" then
       local bindings = load_bindings()
       local seen = load_seen()
