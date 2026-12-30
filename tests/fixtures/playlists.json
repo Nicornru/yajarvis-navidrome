@@ -1,0 +1,49 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "type": "navidrome",
+    "serverVersion": "0.53.3 (abcdef)",
+    "openSubsonic": true,
+    "playlists": {
+      "playlist": [
+        {
+          "id": "pl-001",
+          "name": "Road Trip",
+          "comment": "Old favourites for the road",
+          "owner": "tester",
+          "public": false,
+          "songCount": 24,
+          "duration": 5100,
+          "created": "2026-01-10T09:00:00Z",
+          "changed": "2026-02-01T12:00:00Z",
+          "coverArt": "pl-001"
+        },
+        {
+          "id": "pl-002",
+          "name": "Discover Weekly",
+          "comment": "Fresh picks every week",
+          "owner": "tester",
+          "public": false,
+          "songCount": 30,
+          "duration": 6300,
+          "created": "2026-02-02T06:00:00Z",
+          "changed": "2026-02-02T06:00:00Z",
+          "coverArt": "pl-002"
+        },
+        {
+          "id": "pl-003",
+          "name": "Daily Mix 1",
+          "comment": "Tracks you keep coming back to",
+          "owner": "tester",
+          "public": false,
+          "songCount": 50,
+          "duration": 10500,
+          "created": "2026-02-03T06:00:00Z",
+          "changed": "2026-02-03T06:00:00Z",
+          "coverArt": "pl-003"
+        }
+      ]
+    }
+  }
+}

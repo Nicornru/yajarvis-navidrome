@@ -1,0 +1,70 @@
+{
+  "id": "navidrome",
+  "name": "Navidrome",
+  "version": "1.0.0",
+  "description": "Музыка из вашей библиотеки Navidrome (Subsonic API). «Включи музыку» — случайные треки, «включи <исполнитель или трек>» — поиск по библиотеке.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "media",
+  "icon": "music",
+  "provides": [
+    "music",
+    "tools"
+  ],
+  "permissions": [
+    "network",
+    "storage",
+    "timers",
+    "tools"
+  ],
+  "network_allow": [
+    "192.168.1.53",
+    "http://192.168.1.53:4533"
+  ],
+  "author": "local",
+  "min_core": "0.11.3",
+  "settings": [
+    {
+      "key": "url",
+      "label": "Адрес Navidrome",
+      "type": "text",
+      "default": "http://192.168.1.53:4533",
+      "required": true,
+      "hint": "Например, http://192.168.1.53:4533"
+    },
+    {
+      "key": "username",
+      "label": "Логин",
+      "type": "text",
+      "required": true,
+      "hint": "Пользователь Navidrome"
+    },
+    {
+      "key": "password",
+      "label": "Пароль",
+      "type": "password",
+      "required": true,
+      "hint": "Пароль пользователя Navidrome. Хранится в настройках плагина."
+    },
+    {
+      "key": "max_bitrate",
+      "label": "Качество стрима",
+      "type": "select",
+      "options": [
+        "128",
+        "192",
+        "320"
+      ],
+      "default": "320",
+      "hint": "Битрейт MP3 при стриме с Navidrome: 128, 192 или 320 кбит/с."
+    },
+    {
+      "key": "similar_refill",
+      "label": "Догружать похожее",
+      "type": "bool",
+      "default": true,
+      "hint": "Когда очередь заканчивается, добавлять похожие треки (Subsonic getSimilarSongs)."
+    }
+  ]
+}

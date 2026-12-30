@@ -1,0 +1,947 @@
+-- Navidrome (Subsonic API) music source for YaJarvis.
+local cfg = {
+  url = "",
+  user = "",
+  pass = "",
+  salt = "",
+  max_bitrate = "320",
+  similar_refill = true,
+}
+
+local function trim(s)
+  if s == nil then return "" end
+  return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function arr(t)
+  if type(t) ~= "table" or #t == 0 then return jarvis.json.decode("[]") end
+  return t
+end
+
+local function norm(s)
+  return jarvis.norm(tostring(s or ""))
+end
+
+local function empty_track()
+  return {
+    ID = "",
+    Title = "",
+    Author = "",
+    Album = "",
+    Art = "",
+    Thumb = "",
+    Url = "",
+    Duration = 0,
+    AlbumID = "",
+  }
+end
+
+local state = {
+  phase = "idle",
+  track = empty_track(),
+  pos = 0,
+  dur = 0,
+  queue = {},
+  prev_stack = {},
+  history = {},
+  playlist = false,
+  repeat_all = false,
+  is_repeat = false,
+  radio = true,
+  played = {},
+  audio_gen = 0,
+  consecutive_errors = 0,
+  error = "",
+  liked_ids = {},
+}
+
+local function is_playing()
+  return state.phase == "playing" or state.phase == "buffering"
+end
+
+local function is_active()
+  return state.phase ~= "idle"
+end
+
+local function shuffle_list(list)
+  local n = #list
+  for i = n, 2, -1 do
+    local j = jarvis.random(1, i)
+    list[i], list[j] = list[j], list[i]
+  end
+end
+
+local function auth_query()
+  local salt = cfg.salt
+  local token = jarvis.md5(cfg.pass .. salt)
+  return "u=" .. jarvis.urlencode(cfg.user)
+    .. "&t=" .. token
+    .. "&s=" .. salt
+    .. "&v=1.16.1&c=YaJarvis&f=json"
+end
+
+local function art_url(id)
+  return cfg.url .. "/rest/getCoverArt?" .. auth_query()
+    .. "&id=" .. jarvis.urlencode(id)
+end
+
+local function stream_url(id)
+  return cfg.url .. "/rest/stream?" .. auth_query()
+    .. "&id=" .. jarvis.urlencode(id)
+    .. "&format=mp3&maxBitRate=" .. cfg.max_bitrate
+end
+
+local function api(path, params)
+  if cfg.url == "" then error("Не настроен адрес Navidrome") end
+  if cfg.user == "" then error("Не настроен логин Navidrome") end
+  local url = cfg.url .. "/rest/" .. path .. "?" .. auth_query()
+  if params and params ~= "" then url = url .. "&" .. params end
+  local ok, res = pcall(jarvis.fetch, url, {
+    method = "GET",
+    headers = { ["Accept"] = "application/json" },
+    timeout_ms = 8000,
+  })
+  if not ok then error("Navidrome недоступен: " .. tostring(res)) end
+  if type(res) ~= "table" then error("Navidrome вернул пустой ответ") end
+  if not res.ok then error("Navidrome ответил HTTP " .. tostring(res.status)) end
+  local decoded, data = pcall(jarvis.json.decode, res.body)
+  if not decoded or type(data) ~= "table" then error("Navidrome вернул некорректный JSON") end
+  local root = data["subsonic-response"]
+  if type(root) ~= "table" then error("Navidrome: неожиданный ответ API") end
+  if root.status ~= "ok" then
+    local msg = type(root.error) == "table" and root.error.message or "ошибка запроса"
+    error("Navidrome: " .. tostring(msg))
+  end
+  return root
+end
+
+local function as_list(x)
+  if type(x) ~= "table" then return {} end
+  if x.id ~= nil or x.title ~= nil or x.name ~= nil then return { x } end
+  return x
+end
+
+local function map_tracks(raw)
+  local out = {}
+  for _, s in ipairs(as_list(raw)) do
+    if type(s) == "table" and s.id ~= nil then
+      local id = tostring(s.id)
+      local art = ""
+      local cover = s.coverArt ~= nil and tostring(s.coverArt) or id
+      if cover == "" then cover = id end
+      if cover ~= "" then art = art_url(cover) end
+      if s.starred ~= nil then
+        state.liked_ids[id] = true
+      else
+        state.liked_ids[id] = nil
+      end
+      out[#out + 1] = {
+        ID = id,
+        Title = tostring(s.title or s.name or "Без названия"),
+        Author = tostring(s.artist or s.displayArtist or ""),
+        Album = tostring(s.album or ""),
+        Art = art,
+        Thumb = art,
+        Url = "",
+        Duration = tonumber(s.duration) or 0,
+        AlbumID = tostring(s.albumId or ""),
+      }
+    end
+  end
+  return out
+end
+
+local function api_random(size)
+  local root = api("getRandomSongs", "size=" .. tostring(size or 50))
+  return map_tracks(root.randomSongs and root.randomSongs.song)
+end
+
+local function api_search(query, limit)
+  local root = api("search3", "query=" .. jarvis.urlencode(query)
+    .. "&songCount=" .. tostring(limit or 20) .. "&albumCount=0&artistCount=0")
+  return map_tracks(root.searchResult3 and root.searchResult3.song)
+end
+
+local function api_song(id)
+  local root = api("getSong", "id=" .. jarvis.urlencode(id))
+  local tracks = map_tracks(root.song)
+  if #tracks == 0 then error("Трек не найден в Navidrome") end
+  return tracks[1]
+end
+
+local function api_similar(id, count)
+  local root = api("getSimilarSongs", "id=" .. jarvis.urlencode(id) .. "&count=" .. tostring(count or 10))
+  return map_tracks(root.similarSongs and root.similarSongs.song)
+end
+
+local function api_playlists()
+  local root = api("getPlaylists", "")
+  local out = {}
+  for _, p in ipairs(as_list(root.playlists and root.playlists.playlist)) do
+    if type(p) == "table" and p.id ~= nil then
+      local count = tonumber(p.songCount) or 0
+      out[#out + 1] = {
+        ID = tostring(p.id),
+        Title = tostring(p.name or p.title or "Плейлист"),
+        Count = tostring(count),
+        track_count = count,
+      }
+    end
+  end
+  return out
+end
+
+local function api_playlist(id)
+  local root = api("getPlaylist", "id=" .. jarvis.urlencode(id))
+  local pl = type(root.playlist) == "table" and root.playlist or {}
+  return {
+    id = tostring(pl.id or id),
+    title = tostring(pl.name or ""),
+    tracks = map_tracks(pl.entry),
+  }
+end
+
+local function api_album(id)
+  local root = api("getAlbum", "id=" .. jarvis.urlencode(id))
+  local al = type(root.album) == "table" and root.album or {}
+  return {
+    title = tostring(al.name or ""),
+    tracks = map_tracks(al.song),
+  }
+end
+
+local function record_history(tr)
+  if tr.ID == "" then return end
+  for i, t in ipairs(state.history) do
+    if t.ID == tr.ID then
+      table.remove(state.history, i)
+      break
+    end
+  end
+  state.history[1] = {
+    ID = tr.ID,
+    Title = tr.Title,
+    Author = tr.Author,
+    Album = tr.Album,
+    Art = tr.Art,
+    Thumb = tr.Thumb,
+    Url = tr.Url,
+    Duration = tr.Duration,
+    AlbumID = tr.AlbumID,
+    Updated = jarvis.now(),
+  }
+  while #state.history > 30 do
+    table.remove(state.history)
+  end
+end
+
+local function push_prev(tr)
+  if tr.ID == "" then return end
+  state.prev_stack[#state.prev_stack + 1] = tr
+  while #state.prev_stack > 50 do
+    table.remove(state.prev_stack, 1)
+  end
+end
+
+local function remote_state()
+  local active = is_active()
+  local status_text
+  if state.phase == "idle" then
+    status_text = state.error ~= "" and state.error or "Сейчас ничего не играет"
+  elseif state.phase == "paused" then
+    status_text = "На паузе «" .. state.track.Title .. "»"
+  else
+    status_text = "Играет «" .. state.track.Title .. "»"
+  end
+  return {
+    playing = is_playing(),
+    active = active,
+    paused = state.phase == "paused",
+    proposal = false,
+    personal_search = false,
+    ["repeat"] = state.is_repeat,
+    cur = active and state.track or empty_track(),
+    pos = active and (math.floor((state.pos or 0) * 10 + 0.5) / 10) or 0,
+    dur = active and (state.dur or 0) or 0,
+    status = status_text,
+  }
+end
+
+local function build_snapshot()
+  local active = is_active()
+  local next_list = {}
+  for _, t in ipairs(state.queue) do
+    next_list[#next_list + 1] = t
+    if #next_list >= 50 then break end
+  end
+  local hist = {}
+  for i = 1, math.min(30, #state.history) do
+    hist[i] = state.history[i]
+  end
+  local tr = active and state.track or empty_track()
+  local dur = 0
+  if active then
+    dur = (state.dur and state.dur > 0) and state.dur or (tr.Duration or 0)
+  end
+  local liked_list = {}
+  for id, yes in pairs(state.liked_ids) do
+    if yes then liked_list[#liked_list + 1] = id end
+  end
+  table.sort(liked_list)
+  return {
+    source = "navidrome",
+    source_name = "Navidrome",
+    playing = is_playing(),
+    paused = state.phase == "paused",
+    loading = state.phase == "loading" or state.phase == "buffering",
+    track = tr,
+    album = active and tr.Album or "",
+    cover = active and tr.Art or "",
+    link = active and tr.Url or "",
+    pos = active and (state.pos or 0) or 0,
+    dur = dur,
+    next = arr(next_list),
+    queue = #state.queue,
+    wave = false,
+    can_reorder = true,
+    repeat_mode = state.is_repeat and "one" or state.repeat_all and "all" or "off",
+    radio = state.radio,
+    ["repeat"] = state.is_repeat,
+    liked = active and tr.ID ~= "" and (state.liked_ids[tr.ID] == true) or false,
+    can_like = true,
+    liked_ids = arr(liked_list),
+    history = arr(hist),
+    error = state.error,
+  }
+end
+
+local function ok_reply(value)
+  return { state = remote_state(), value = value }
+end
+
+local function stop_audio_only()
+  if jarvis.audio then
+    pcall(jarvis.audio.stop)
+  end
+  state.audio_gen = (state.audio_gen or 0) + 1
+end
+
+local function halt(pause)
+  stop_audio_only()
+  if pause and is_active() and state.track.ID ~= "" then
+    state.phase = "paused"
+  else
+    state.phase = "idle"
+    state.track = empty_track()
+    state.pos = 0
+    state.dur = 0
+    state.queue = {}
+    state.played = {}
+    state.playlist = false
+  end
+  if not pause then
+    state.error = ""
+  end
+end
+
+local function apply_settings(s)
+  s = type(s) == "table" and s or {}
+  local old_url, old_user, old_pass = cfg.url, cfg.user, cfg.pass
+  local new_url = trim(s.url ~= nil and s.url or cfg.url)
+  new_url = new_url:gsub("/+$", "")
+  cfg.url = new_url
+  cfg.user = trim(s.username ~= nil and s.username or cfg.user)
+  cfg.pass = tostring(s.password ~= nil and s.password or cfg.pass)
+  local br = tostring(s.max_bitrate ~= nil and s.max_bitrate or cfg.max_bitrate)
+  if br ~= "128" and br ~= "192" and br ~= "320" then br = "320" end
+  cfg.max_bitrate = br
+  local sr = s.similar_refill
+  if sr == nil then sr = cfg.similar_refill end
+  cfg.similar_refill = not (sr == false or sr == "false")
+  if cfg.url ~= old_url or cfg.user ~= old_user or cfg.pass ~= old_pass then
+    cfg.salt = tostring(jarvis.random(100000, 999999))
+    if old_url ~= "" and is_active() then
+      halt(false)
+    end
+  end
+end
+
+local function start_track(track, start_sec)
+  start_sec = tonumber(start_sec) or 0
+  if start_sec < 0 then start_sec = 0 end
+  if is_active() and state.track.ID ~= "" and state.track.ID ~= track.ID then
+    push_prev(state.track)
+  end
+  state.track = track
+  state.pos = start_sec
+  state.dur = track.Duration or 0
+  state.phase = "buffering"
+  state.error = ""
+  record_history(track)
+  local ok, res = pcall(jarvis.audio.play, stream_url(track.ID), {
+    start_sec = start_sec,
+    duration = track.Duration or 0,
+  })
+  if not ok then
+    state.phase = "idle"
+    state.error = tostring(res)
+    error("Не удалось запустить трек: " .. tostring(res))
+  end
+  state.audio_gen = tonumber(res and res.generation) or (state.audio_gen + 1)
+  return track
+end
+
+local function begin_batch(tracks, playlist_mode)
+  local first = table.remove(tracks, 1)
+  if not first then error("Список треков пуст") end
+  state.played = {}
+  state.queue = {}
+  for _, t in ipairs(tracks) do
+    state.queue[#state.queue + 1] = t
+  end
+  state.playlist = playlist_mode == true
+  if state.playlist then state.repeat_all = false end
+  state.consecutive_errors = 0
+  return start_track(first, 0)
+end
+
+local WAVE_QUERIES = {
+  [""] = true,
+  ["музыка"] = true,
+  ["музыку"] = true,
+  ["музыки"] = true,
+  ["музыка мне"] = true,
+  ["музыку мне"] = true,
+  ["включи музыку"] = true,
+  ["что-нибудь"] = true,
+  ["музычку"] = true,
+  ["play some music"] = true,
+}
+
+local PLAYLIST_QUERIES = {
+  ["плейлист"] = true,
+  ["какой-нибудь плейлист"] = true,
+  ["какой нибудь плейлист"] = true,
+  ["любой плейлист"] = true,
+  ["случайный плейлист"] = true,
+  ["включи плейлист"] = true,
+  ["включи какой-нибудь плейлист"] = true,
+  ["play playlist"] = true,
+  ["play some playlist"] = true,
+}
+
+local function is_playlist_query(q)
+  return PLAYLIST_QUERIES[norm(q)] == true
+end
+
+local function is_generic_query(q)
+  local n = norm(q)
+  return WAVE_QUERIES[n] == true or PLAYLIST_QUERIES[n] == true
+end
+
+local function play_random()
+  local tracks = api_random(50)
+  if #tracks == 0 then error("В библиотеке Navidrome нет треков") end
+  shuffle_list(tracks)
+  return begin_batch(tracks, false)
+end
+
+local function refill_similar(current_id, queue_ids)
+  local seen = { [tostring(current_id or "")] = true }
+  for _, id in ipairs(queue_ids or {}) do
+    seen[tostring(id)] = true
+  end
+  local out = {}
+  for _, t in ipairs(api_similar(current_id, 10)) do
+    if not seen[t.ID] then
+      seen[t.ID] = true
+      out[#out + 1] = t
+    end
+  end
+  return out
+end
+
+local function advance_next(skip_feedback)
+  if state.is_repeat and not skip_feedback and state.track.ID ~= "" then
+    return start_track(state.track, 0)
+  end
+  if state.playlist or state.repeat_all then
+    if state.track.ID ~= "" then state.played[#state.played + 1] = state.track end
+    if #state.queue == 0 and state.repeat_all and #state.played > 0 then
+      state.queue, state.played = state.played, {}
+    end
+  end
+  if #state.queue > 0 then
+    local nxt = table.remove(state.queue, 1)
+    return start_track(nxt, 0)
+  end
+  if state.playlist then
+    halt(false)
+    return nil
+  end
+  if state.radio then
+    local cur_id = state.track.ID
+    local tracks = nil
+    if cfg.similar_refill and cur_id ~= "" then
+      local qids = {}
+      for _, t in ipairs(state.queue) do qids[#qids + 1] = t.ID end
+      local ok, res = pcall(refill_similar, cur_id, qids)
+      if ok then
+        tracks = res
+      else
+        jarvis.log("Navidrome: не удалось догрузить похожее: " .. tostring(res))
+      end
+    end
+    if not tracks or #tracks == 0 then
+      tracks = api_random(50)
+      local filtered = {}
+      for _, t in ipairs(tracks) do
+        if t.ID ~= cur_id then filtered[#filtered + 1] = t end
+      end
+      tracks = filtered
+      shuffle_list(tracks)
+    end
+    if #tracks > 0 then
+      local first = table.remove(tracks, 1)
+      state.queue = tracks
+      state.played = {}
+      return start_track(first, 0)
+    end
+  end
+  halt(false)
+  return nil
+end
+
+local function on_tick()
+  if not (state.phase == "playing" or state.phase == "buffering") then
+    return
+  end
+  if not jarvis.audio then return end
+  local ast = jarvis.audio.state()
+  if type(ast) ~= "table" or tonumber(ast.generation) ~= state.audio_gen then
+    return
+  end
+  if ast.playing then
+    state.phase = "playing"
+    state.pos = tonumber(ast.pos) or state.pos
+    if (tonumber(ast.dur) or 0) > 0 then
+      state.dur = tonumber(ast.dur)
+    end
+    state.consecutive_errors = 0
+  elseif ast.ended then
+    local err = trim(ast.error)
+    if err ~= "" then
+      jarvis.log("Navidrome: " .. err)
+      state.error = err
+      state.consecutive_errors = (state.consecutive_errors or 0) + 1
+      if state.consecutive_errors >= 3 then
+        halt(false)
+        state.error = err
+        return
+      end
+      local ok, e = pcall(advance_next, false)
+      if not ok then
+        state.phase = "idle"
+        state.error = err
+        jarvis.log("Navidrome: не удалось перейти к следующему треку: " .. tostring(e))
+      end
+    else
+      state.consecutive_errors = 0
+      local ok, e = pcall(advance_next, false)
+      if not ok then
+        state.phase = "idle"
+        state.error = tostring(e)
+        jarvis.log("Navidrome: не удалось перейти к следующему треку: " .. tostring(e))
+      end
+    end
+  end
+end
+
+function init()
+  apply_settings(jarvis.settings)
+  jarvis.timers.every(500, function()
+    local ok, err = pcall(on_tick)
+    if not ok then jarvis.log("Navidrome tick: " .. tostring(err)) end
+  end)
+  jarvis.status("Готов")
+end
+
+function configure(s)
+  apply_settings(s)
+end
+
+function stop()
+  halt(false)
+end
+
+function volume(req)
+  if jarvis.audio and type(req) == "table" and tonumber(req.v) then
+    jarvis.audio.set_gain(tonumber(req.v))
+  end
+  return true
+end
+
+local function find_playlist(pls, query)
+  local q = norm(query)
+  if q == "" then return nil end
+  for _, p in ipairs(pls) do
+    if norm(p.Title) == q then return p end
+  end
+  for _, p in ipairs(pls) do
+    if norm(p.Title):find(q, 1, true) or q:find(norm(p.Title), 1, true) then return p end
+  end
+  return nil
+end
+
+local function pick_wave_playlist(list)
+  local discovery = nil
+  for _, p in ipairs(list or {}) do
+    if type(p) == "table" then
+      local name = norm(p.Title or p.name)
+      if name:find("daily mix", 1, true) then return p end
+      if not discovery and name:find("discover", 1, true) then discovery = p end
+    end
+  end
+  return discovery
+end
+
+local function start_playlist(pl, shuffle)
+  local tracks = pl.tracks
+  if #tracks == 0 then error("В плейлисте нет треков") end
+  if shuffle == true then shuffle_list(tracks) end
+  return begin_batch(tracks, true)
+end
+
+local function locate_queue(index, expected)
+  local n = tonumber(index)
+  if not n or n < 0 or n ~= math.floor(n) then error("Неверная позиция") end
+  local pos = n + 1
+  local tr = state.queue[pos]
+  if not tr or (type(expected) == "string" and expected ~= "" and expected ~= tr.ID) then
+    error("Очередь уже изменилась")
+  end
+  return pos, tr
+end
+
+function music(req)
+  req = type(req) == "table" and req or {}
+  local op = trim(req.op)
+  local args = type(req.args) == "table" and req.args or {}
+
+  if op == "state" or op == "status" then
+    return ok_reply(remote_state())
+  elseif op == "snapshot" then
+    return ok_reply(build_snapshot())
+  elseif op == "play" then
+    local q = trim(args.query)
+    if is_generic_query(q) then
+      local pls = api_playlists()
+      local found = pick_wave_playlist(pls)
+      if not found and is_playlist_query(q) then
+        for _, p in ipairs(pls) do
+          if type(p) == "table" then found = p break end
+        end
+      end
+      if found then
+        local pl = api_playlist(found.ID)
+        if #pl.tracks > 0 then
+          local tr = start_playlist(pl)
+          if is_playlist_query(q) and pl.title ~= "" then
+            local reply = {}
+            for k, v in pairs(tr) do reply[k] = v end
+            reply.Title = "плейлист «" .. pl.title .. "» — " .. tostring(tr.Title or tr.title or "трек")
+            return ok_reply(reply)
+          end
+          return ok_reply(tr)
+        end
+      end
+      if is_playlist_query(q) then error("В Navidrome нет плейлистов") end
+      local tr = play_random()
+      return ok_reply(tr)
+    end
+    local tracks = api_search(q, 20)
+    if #tracks == 0 then
+      error("Ничего не нашёл в Navidrome по запросу «" .. q .. "»")
+    end
+    local tr = begin_batch(tracks, true)
+    return ok_reply(tr)
+  elseif op == "propose" then
+    error("Не поддерживается")
+  elseif op == "enqueue" then
+    local id = trim(args.id)
+    local tr = nil
+    if id ~= "" then
+      tr = api_song(id)
+    else
+      local q = trim(args.query)
+      if q == "" then error("Не указан трек") end
+      local tracks = api_search(q, 1)
+      if #tracks == 0 then error("Не нашёл «" .. q .. "» в Navidrome") end
+      tr = tracks[1]
+    end
+    if is_active() then
+      state.queue[#state.queue + 1] = tr
+    else
+      state.playlist = false
+      state.repeat_all = false
+      state.queue = {}
+      state.played = {}
+      start_track(tr, 0)
+    end
+    return ok_reply(tr)
+  elseif op == "play_id" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан id трека") end
+    local tr = api_song(id)
+    state.playlist = false
+    state.repeat_all = false
+    state.queue = {}
+    state.played = {}
+    start_track(tr, 0)
+    return ok_reply(tr)
+  elseif op == "play_liked" then
+    error("Не поддерживается")
+  elseif op == "play_playlist" then
+    local pl = nil
+    local id = trim(args.id)
+    if id ~= "" then
+      pl = api_playlist(id)
+    else
+      local q = trim(args.query)
+      if q == "" then error("Не указан плейлист") end
+      local found = find_playlist(api_playlists(), q)
+      if not found then error("Плейлист «" .. q .. "» не найден в Navidrome") end
+      pl = api_playlist(found.ID)
+    end
+    return ok_reply(start_playlist(pl, args.shuffle))
+  elseif op == "play_album" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан альбом") end
+    local al = api_album(id)
+    local tracks = al.tracks
+    if #tracks == 0 then error("В альбоме нет треков") end
+    if args.shuffle == true then shuffle_list(tracks) end
+    local tr = begin_batch(tracks, true)
+    return ok_reply(tr)
+  elseif op == "pause" then
+    if state.phase == "playing" or state.phase == "buffering" then
+      halt(true)
+    end
+    return ok_reply(remote_state())
+  elseif op == "resume" then
+    if state.phase == "paused" and state.track.ID ~= "" then
+      local tr = start_track(state.track, state.pos or 0)
+      return ok_reply(tr)
+    end
+    return ok_reply(remote_state())
+  elseif op == "resume_saved" then
+    if state.track.ID ~= "" then
+      local tr = start_track(state.track, state.pos or 0)
+      return ok_reply(tr)
+    end
+    if #state.history > 0 then
+      local tr = start_track(state.history[1], 0)
+      return ok_reply(tr)
+    end
+    local tr = play_random()
+    return ok_reply(tr)
+  elseif op == "stop" then
+    halt(false)
+    return ok_reply(remote_state())
+  elseif op == "next" or op == "related" then
+    local tr = advance_next(true)
+    if tr then
+      return ok_reply("Включил «" .. tr.Title .. "».")
+    end
+    return ok_reply("Остановлено.")
+  elseif op == "prev" then
+    if #state.prev_stack > 0 then
+      local prev_tr = table.remove(state.prev_stack)
+      start_track(prev_tr, 0)
+      return ok_reply(prev_tr)
+    end
+    if is_active() and state.track.ID ~= "" then
+      start_track(state.track, 0)
+      return ok_reply(state.track)
+    end
+    error("Нет предыдущего трека")
+  elseif op == "seek" then
+    if not is_active() or state.track.ID == "" then
+      error("Сейчас ничего не играет")
+    end
+    local dur = state.dur > 0 and state.dur or (state.track.Duration or 0)
+    local target
+    if args.sec ~= nil then
+      target = tonumber(args.sec) or 0
+    else
+      local delta = tonumber(args.delta) or 0
+      target = (args.abs == true) and delta or ((state.pos or 0) + delta)
+    end
+    if target < 0 then target = 0 end
+    if dur > 1 and target > dur - 1 then target = dur - 1 end
+    local tr = start_track(state.track, target)
+    return ok_reply(tr)
+  elseif op == "like" or op == "dislike" then
+    local id = trim(args.id)
+    if id == "" then id = state.track.ID end
+    if id == "" then error("Нет активного трека") end
+    local liked = op == "like"
+    api(liked and "star" or "unstar", "id=" .. jarvis.urlencode(id))
+    state.liked_ids[id] = liked or nil
+    return ok_reply({ id = id, liked = liked })
+  elseif op == "radio" then
+    local on = args.on
+    if on == nil then on = not state.radio end
+    state.radio = (on == true)
+    return ok_reply(state.radio)
+  elseif op == "repeat" then
+    local on = args.on
+    if args.mode ~= nil then on = args.mode == "one" end
+    if args.on == nil and args.mode == nil then on = not state.is_repeat end
+    state.repeat_all = args.mode == "all"
+    state.is_repeat = on == true
+    if not state.playlist and not state.repeat_all then state.played = {} end
+    return ok_reply(state.is_repeat)
+  elseif op == "search" then
+    local q = trim(args.query)
+    if q == "" then return ok_reply({ items = arr({}) }) end
+    local items = api_search(q, 20)
+    return ok_reply({ items = arr(items) })
+  elseif op == "library" then
+    local pls = api_playlists()
+    return ok_reply({ playlists = arr(pls), items = arr(pls), albums = arr({}), artists = arr({}) })
+  elseif op == "playlist_tracks" or op == "playlist_items" then
+    local id = trim(args.id)
+    if id == "" then error("Не указан id плейлиста") end
+    local pl = api_playlist(id)
+    local tracks = pl.tracks
+    return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = pl.title })
+  elseif op == "queue_move" or op == "queue_remove" or op == "unqueue" or op == "queue_play" then
+    local pos, tr = locate_queue(args.index, args.expected)
+    if op == "queue_move" then
+      local to, target = locate_queue(args.to, args.target)
+      table.remove(state.queue, pos)
+      table.insert(state.queue, to, tr)
+      return ok_reply(build_snapshot())
+    elseif op == "queue_play" then
+      local previous = state.track
+      start_track(tr, 0)
+      if (state.playlist or state.repeat_all) and previous.ID ~= "" then
+        state.played[#state.played + 1] = previous
+      end
+      table.remove(state.queue, pos)
+      return ok_reply(tr)
+    else
+      table.remove(state.queue, pos)
+      return ok_reply(build_snapshot())
+    end
+  elseif op == "queue_clear" then
+    state.queue = {}
+    return ok_reply(build_snapshot())
+  else
+    error("Операция не поддерживается: " .. op)
+  end
+end
+
+local function validate_ids(ids)
+  if type(ids) ~= "table" then error("ids должен быть массивом строк") end
+  local n = #ids
+  if n == 0 then error("Список id пуст") end
+  if n > 50 then error("Слишком много id (максимум 50)") end
+  local count = 0
+  for k, v in pairs(ids) do
+    count = count + 1
+    if math.type(k) ~= "integer" or k < 1 or k > n then error("ids должен быть массивом строк") end
+    if type(v) ~= "string" or trim(v) == "" then error("ids должен содержать непустые строки") end
+  end
+  if count ~= n then error("ids должен быть массивом строк") end
+  return ids
+end
+
+local function state_view()
+  local active = is_active()
+  local id = active and state.track.ID or ""
+  local title = active and state.track.Title or ""
+  return {
+    playing = is_playing(),
+    paused = state.phase == "paused",
+    track_title = title ~= "" and title or nil,
+    queue_len = #state.queue,
+    source_id = id ~= "" and id or nil,
+  }
+end
+
+local function tool_play_ids(args)
+  args = type(args) == "table" and args or {}
+  local tracks = {}
+  for _, id in ipairs(validate_ids(args.ids)) do
+    tracks[#tracks + 1] = api_song(id)
+  end
+  if args.shuffle == true then shuffle_list(tracks) end
+  begin_batch(tracks, true)
+  return state_view()
+end
+
+local function tool_enqueue_ids(args)
+  local ids = validate_ids(type(args) == "table" and args.ids or nil)
+  local tracks = {}
+  for _, id in ipairs(ids) do
+    tracks[#tracks + 1] = api_song(id)
+  end
+  if is_active() then
+    for _, t in ipairs(tracks) do
+      state.queue[#state.queue + 1] = t
+    end
+  else
+    state.playlist = false
+    state.repeat_all = false
+    state.played = {}
+    local first = table.remove(tracks, 1)
+    state.queue = tracks
+    start_track(first, 0)
+  end
+  return state_view()
+end
+
+return {
+  init = init,
+  configure = configure,
+  stop = stop,
+  volume = volume,
+  music = music,
+  pick_wave_playlist = pick_wave_playlist,
+  refill_similar = refill_similar,
+  tools = {
+    {
+      name = "navidrome_play_ids",
+      description = "Включить треки из Navidrome по их ID (внутренний).",
+      parameters = {
+        type = "object",
+        properties = {
+          ids = { type = "array", items = { type = "string" }, description = "ID треков Navidrome (1–50)" },
+          shuffle = { type = "boolean", description = "Перемешать перед воспроизведением" },
+        },
+        required = { "ids" },
+      },
+      handler = tool_play_ids,
+    },
+    {
+      name = "navidrome_enqueue_ids",
+      description = "Добавить треки из Navidrome по их ID в конец очереди (внутренний).",
+      parameters = {
+        type = "object",
+        properties = {
+          ids = { type = "array", items = { type = "string" }, description = "ID треков Navidrome (1–50)" },
+        },
+        required = { "ids" },
+      },
+      handler = tool_enqueue_ids,
+    },
+    {
+      name = "navidrome_state",
+      description = "Текущее состояние плеера Navidrome (внутренний).",
+      parameters = { type = "object", properties = {} },
+      handler = function() return state_view() end,
+    },
+  },
+}

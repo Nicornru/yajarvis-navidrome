@@ -1,0 +1,77 @@
+{
+  "subsonic-response": {
+    "status": "ok",
+    "version": "1.16.1",
+    "type": "navidrome",
+    "serverVersion": "0.53.3 (abcdef)",
+    "openSubsonic": true,
+    "searchResult3": {
+      "song": [
+        {
+          "id": "tr-001",
+          "parent": "al-001",
+          "isDir": false,
+          "title": "Northern Lights",
+          "album": "Aurora",
+          "artist": "Example Artist",
+          "albumId": "al-001",
+          "artistId": "ar-001",
+          "coverArt": "al-001",
+          "duration": 215,
+          "bitRate": 320,
+          "contentType": "audio/mpeg",
+          "suffix": "mp3",
+          "size": 8612345,
+          "starred": "2026-01-15T10:30:00Z",
+          "playCount": 7,
+          "discNumber": 1,
+          "track": 1,
+          "year": 2021,
+          "genre": "Electronic"
+        },
+        {
+          "id": "tr-002",
+          "parent": "al-002",
+          "isDir": false,
+          "title": "Midnight Drive",
+          "album": "Neon Roads",
+          "artist": "Another Artist",
+          "albumId": "al-002",
+          "artistId": "ar-002",
+          "coverArt": "al-002",
+          "duration": 184,
+          "bitRate": 256,
+          "contentType": "audio/mpeg",
+          "suffix": "mp3",
+          "size": 5901234,
+          "playCount": 0,
+          "discNumber": 1,
+          "track": 2,
+          "year": 2022,
+          "genre": "Synthwave"
+        },
+        {
+          "id": "tr-003",
+          "parent": "al-003",
+          "isDir": false,
+          "title": "Empty Cover",
+          "album": "No Art",
+          "artist": "Third Artist",
+          "albumId": "al-003",
+          "artistId": "ar-003",
+          "coverArt": "",
+          "duration": 200,
+          "bitRate": 320,
+          "contentType": "audio/mpeg",
+          "suffix": "mp3",
+          "size": 5000000,
+          "playCount": 0,
+          "discNumber": 1,
+          "track": 1,
+          "year": 2023,
+          "genre": "Ambient"
+        }
+      ]
+    }
+  }
+}
