@@ -50,4 +50,8 @@ wsl -d Debian lua5.4 tests/run.lua
 
 - Платформа и API плагинов: [newfpv/YaJarvis](https://github.com/newfpv/YaJarvis) —
   plugin API, Lua-рантайм, `docs/PLUGIN-AGENT.md`.
+- Мультиаккаунт по голосу (событие `dialog.speaker`, мастер привязки, действия
+  `bind-user` / `unbind-user`) сделан по образцу плагина
+  [xpoh697/yajarvis-plugin-music-assistant](https://github.com/xpoh697/yajarvis-plugin-music-assistant)
+  (MIT, © 2026 xpoh697).
 - Автор плагина: **Nicornru**.
