@@ -54,4 +54,3 @@ wsl -d Debian lua5.4 tests/run.lua
   `bind-user` / `unbind-user`) сделан по образцу плагина
   [xpoh697/yajarvis-plugin-music-assistant](https://github.com/xpoh697/yajarvis-plugin-music-assistant)
   (MIT, © 2026 xpoh697).
-- Автор плагина: **Nicornru**.
