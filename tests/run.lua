@@ -148,6 +148,7 @@ do
   f:close()
 end
 local mock_similar_raw = similar_raw
+local mock_starred_empty = false
 
 local function find_song(id)
   for _, s in ipairs(fixture_songs) do
@@ -259,6 +260,23 @@ jarvis = {
       return { ok = true, status = 200, body = '{"subsonic-response":{"status":"ok","version":"1.16.1","randomSongs":{"song":' .. json_encode(fixture_songs) .. '}}}' }
     elseif url:find("/rest/getSimilarSongs?", 1, true) then
       return { ok = true, status = 200, body = mock_similar_raw }
+    elseif url:find("/rest/getStarred2?", 1, true) then
+      local songs = mock_starred_empty and {} or fixture_songs
+      return { ok = true, status = 200, body = '{"subsonic-response":{"status":"ok","version":"1.16.1","starred2":{"song":' .. json_encode(songs) .. '}}}' }
+    elseif url:find("/rest/getAlbumList2?", 1, true) then
+      local albums = {
+        { id = "al-001", name = "Aurora", artist = "Example Artist", coverArt = "al-001", songCount = 10 },
+        { id = "al-002", name = "Neon Roads", artist = "Another Artist", coverArt = "al-002", songCount = 8 },
+      }
+      return { ok = true, status = 200, body = '{"subsonic-response":{"status":"ok","version":"1.16.1","albumList2":{"album":' .. json_encode(albums) .. '}}}' }
+    elseif url:find("/rest/getArtists?", 1, true) then
+      local artists = {
+        { name = "E", artist = { { id = "ar-001", name = "Example Artist", albumCount = 1 } } },
+        { name = "A", artist = { { id = "ar-002", name = "Another Artist", albumCount = 1 } } },
+      }
+      return { ok = true, status = 200, body = '{"subsonic-response":{"status":"ok","version":"1.16.1","artists":{"index":' .. json_encode(artists) .. '}}}' }
+    elseif url:find("/rest/scrobble?", 1, true) then
+      return { ok = true, status = 200, body = '{"subsonic-response":{"status":"ok","version":"1.16.1"}}' }
     end
     return { ok = false, status = 404, body = "" }
   end,
@@ -273,6 +291,7 @@ local function fresh(extra_settings)
   jarvis.on_event_handler = nil
   mock_playlists_raw = playlists_raw
   mock_similar_raw = similar_raw
+  mock_starred_empty = false
   local s = {}
   for k, v in pairs(DEFAULT_SETTINGS) do s[k] = v end
   for k, v in pairs(extra_settings or {}) do s[k] = v end
@@ -959,16 +978,19 @@ test("speaker_creds_split: плейлисты под спикером, поис�
   assert(st:find("u=tester", 1, true), "stream должен идти под дефолтом: " .. st)
 end)
 
-section("Task 1 1.1.0: публичный манифест")
+section("Task 1 1.2.0: публичный манифест 0.11.10")
 
-test("plugin.json 1.1.0: events, actions, CIDR, пустой url, автор, без старого IP", function()
+test("plugin.json 1.2.0: events, actions, CIDR, url из настроек, типы, пустой url, автор, без старого IP", function()
   local f = assert(io.open(plugin_dir .. "/plugin.json", "rb"))
   local raw = f:read("a")
   f:close()
   local m = json_decode(raw)
-  assert(m.version == "1.1.0", "version = " .. tostring(m.version))
+  assert(m.version == "1.2.0", "version = " .. tostring(m.version))
   assert(m.author == "Nicornru", "author = " .. tostring(m.author))
-  assert(m.min_core == "0.11.3", "min_core = " .. tostring(m.min_core))
+  assert(m.min_core == "0.11.10", "min_core = " .. tostring(m.min_core))
+  assert(m.homepage == "https://github.com/Nicornru/yajarvis-navidrome", "homepage = " .. tostring(m.homepage))
+  assert(contains(m.types or {}, "music"), "types без music")
+  assert(contains(m.network_allow_from_settings or {}, "url"), "network_allow_from_settings без url")
   assert(contains(m.permissions or {}, "events"), "permissions без events")
   local acts = {}
   for _, a in ipairs(m.actions or {}) do acts[a.id] = a.label end
@@ -983,6 +1005,155 @@ test("plugin.json 1.1.0: events, actions, CIDR, пустой url, автор, б
   assert(url_set and url_set.default == "", "setting url default не пустой")
   local old_ip = "192.168.1." .. "53"
   assert(not raw:find(old_ip, 1, true), "в plugin.json остался старый IP")
+end)
+
+section("0.11.10: исключения, shuffle, live, автозапуск, избранное")
+
+test("snapshot: live=false и пустой blocked", function()
+  local plugin = fresh()
+  plugin.init()
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(snap.live == false, "live = " .. tostring(snap.live))
+  assert(type(snap.blocked) == "table", "blocked нет")
+  assert(type(snap.blocked.artists) == "table" and #snap.blocked.artists == 0, "blocked.artists не пуст")
+  assert(type(snap.blocked.tracks) == "table" and #snap.blocked.tracks == 0, "blocked.tracks не пуст")
+end)
+
+test("dont_recommend track: сохраняется, snapshot.blocked, skip переключает трек", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play_id", args = { id = "tr-001" } })
+  local r = plugin.music({ op = "dont_recommend", args = {
+    kind = "track", id = "tr-001", title = "Northern Lights", author = "Example Artist", skip = true,
+  } })
+  assert(r.value and r.value.ok == true and r.value.kind == "track", "ответ: " .. json_encode(r.value))
+  local b = jarvis.store.get("blocked")
+  assert(b and type(b.tracks) == "table" and #b.tracks == 1 and b.tracks[1].id == "tr-001", "исключение не сохранено")
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(#snap.blocked.tracks == 1 and snap.blocked.tracks[1].id == "tr-001", "blocked в snapshot неверен")
+  assert(snap.blocked.tracks[1].title == "Northern Lights" and snap.blocked.tracks[1].author == "Example Artist")
+  assert(snap.track.ID ~= "tr-001", "skip должен переключить трек, остался " .. tostring(snap.track.ID))
+end)
+
+test("рекомендации и похожее фильтруют исключённый трек", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "dont_recommend", args = {
+    kind = "track", id = "tr-001", title = "Northern Lights", author = "Example Artist",
+  } })
+  plugin.music({ op = "resume_saved" })
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(snap.track.ID ~= "tr-001", "исключённый трек всё ещё играет")
+  for _, t in ipairs(snap.next) do
+    assert(t.ID ~= "tr-001", "исключённый трек попал в очередь")
+  end
+  local last = audio_calls[#audio_calls] and audio_calls[#audio_calls].url or ""
+  assert(not last:find("id=tr-001", 1, true), "audio.play запустил исключённый трек: " .. last)
+  local similar = plugin.refill_similar("tr-002", {})
+  for _, t in ipairs(similar) do
+    assert(t.ID ~= "tr-001", "refill_similar вернул исключённый трек")
+  end
+end)
+
+test("dont_recommend/allow_recommend исполнителя и undo по id+name", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "dont_recommend", args = { kind = "artist", name = "Example Artist" } })
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(#snap.blocked.artists == 1 and snap.blocked.artists[1].name == "Example Artist", "blocked.artists неверен")
+  plugin.music({ op = "resume_saved" })
+  snap = plugin.music({ op = "snapshot" }).value
+  assert(not tostring(snap.track.Author):find("Example Artist", 1, true), "трек исключённого исполнителя играет")
+  local r = plugin.music({ op = "allow_recommend", args = {
+    kind = "artist", id = "ar-001", name = "Example Artist",
+  } })
+  assert(r.value and r.value.ok == true, "allow_recommend не подтвердил")
+  snap = plugin.music({ op = "snapshot" }).value
+  assert(#snap.blocked.artists == 0, "исполнитель не вернулся в рекомендации")
+  local ok, err = pcall(plugin.music, { op = "allow_recommend", args = { kind = "artist", name = "Example Artist" } })
+  assert(not ok and tostring(err):find("нет такой записи", 1, true), "повторный allow должен вернуть ошибку: " .. tostring(err))
+  -- повторное добавление идемпотентно, запись одна
+  plugin.music({ op = "dont_recommend", args = { kind = "track", id = "tr-002", title = "Midnight Drive", author = "Another Artist" } })
+  local r2 = plugin.music({ op = "dont_recommend", args = { kind = "track", id = "tr-002", title = "Midnight Drive", author = "Another Artist" } })
+  assert(r2.value and r2.value.ok == true, "повторный dont_recommend должен быть ok")
+  assert(#plugin.music({ op = "snapshot" }).value.blocked.tracks == 1, "дубль исключения записан дважды")
+end)
+
+test("like с liked=false снимает звезду", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play_id", args = { id = "tr-001" } })
+  local r = plugin.music({ op = "like", args = { id = "tr-001", liked = false } })
+  assert(r.value and r.value.liked == false, "ответ like: " .. json_encode(r.value))
+  local urls = fetch_urls("/rest/unstar?")
+  assert(#urls == 1, "ожидался 1 unstar, было " .. tostring(#urls))
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(snap.liked == false and #snap.liked_ids == 0, "трек остался в избранном")
+end)
+
+test("shuffle on/off: текущий трек на месте, очередь возвращается", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play", args = { query = "Northern" } })
+  local old = jarvis.random
+  jarvis.random = function(a, b) return a end
+  local ok, err = pcall(function()
+    local r = plugin.music({ op = "shuffle", args = { on = true } })
+    assert(r.value == true, "shuffle не подтверждён")
+    local snap = plugin.music({ op = "snapshot" }).value
+    assert(snap.track.ID == "tr-001", "текущий трек сменился: " .. tostring(snap.track.ID))
+    assert(snap.next[1].ID == "tr-003" and snap.next[2].ID == "tr-002", "порядок после shuffle неверен")
+    plugin.music({ op = "shuffle", args = { on = false } })
+    snap = plugin.music({ op = "snapshot" }).value
+    assert(snap.next[1].ID == "tr-002" and snap.next[2].ID == "tr-003", "исходный порядок не вернулся")
+  end)
+  jarvis.random = old
+  assert(ok, err)
+end)
+
+test("autoplay: дефолтный запрос ядра запускает волну без поиска", function()
+  local plugin = fresh()
+  plugin.init()
+  local r = plugin.music({ op = "play", args = { query = "Популярные музыкальные хиты", autoplay = true } })
+  assert(r.state and r.state.playing == true, "плеер не подтвердил запуск")
+  assert(#fetch_urls("/rest/search3?") == 0, "autoplay не должен идти в search3")
+  assert(#audio_calls == 1, "audio.play не вызван")
+end)
+
+test("play_liked: избранное, index, queue", function()
+  local plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play_liked", args = { shuffle = false } })
+  assert(#fetch_urls("/rest/getStarred2?") == 1, "ожидался getStarred2")
+  local snap = plugin.music({ op = "snapshot" }).value
+  assert(snap.track.ID == "tr-001" and snap.playing == true, "играет не tr-001")
+  assert(snap.queue == #fixture_songs - 1, "queue = " .. tostring(snap.queue))
+
+  plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play_liked", args = { index = 1, shuffle = false } })
+  assert(audio_calls[1].url:find("id=tr-002", 1, true), "index=1 должен стартовать с tr-002")
+
+  plugin = fresh()
+  plugin.init()
+  plugin.music({ op = "play_id", args = { id = "tr-003" } })
+  local before = #audio_calls
+  local r = plugin.music({ op = "play_liked", args = { queue = true, shuffle = false } }).value
+  assert(r.queued == true and r.track and r.track.ID == "tr-001", "queue-ответ неверен")
+  assert(#audio_calls == before, "queue не должен перезапускать звук")
+  snap = plugin.music({ op = "snapshot" }).value
+  assert(snap.track.ID == "tr-003", "текущий трек сменился")
+end)
+
+test("library: albums/artists и playlist_items liked", function()
+  local plugin = fresh()
+  plugin.init()
+  local lib = plugin.music({ op = "library" }).value
+  assert(#lib.albums == 2 and lib.albums[1].Title == "Aurora", "albums: " .. json_encode(lib.albums))
+  assert(#lib.artists == 2 and lib.artists[1].Title == "Example Artist", "artists: " .. json_encode(lib.artists))
+  assert(#lib.playlists > 0, "playlists пропали")
+  local r = plugin.music({ op = "playlist_items", args = { id = "liked" } }).value
+  assert(#r.items == #fixture_songs, "liked items = " .. tostring(#r.items))
 end)
 
 -- Runner --------------------------------------------------------------------

@@ -54,6 +54,7 @@ local state = {
   error = "",
   liked_ids = {},
   current_speaker = nil,
+  shuffle_saved = nil,
 }
 
 local function is_playing()
@@ -103,6 +104,189 @@ end
 local function save_seen(s)
   seen_cache = s
   jarvis.store.set("seen_speakers", s)
+end
+
+-- Исключения из рекомендаций (0.11.10): храним в jarvis.store ключом "blocked".
+local blocked_cache = nil
+
+local function normalize_blocked_artist(raw)
+  local id = trim(raw.id or raw.ID)
+  local name = trim(raw.name or raw.Name)
+  if name == "" and id == "" then return nil end
+  if id == "" then id = "name:" .. norm(name) end
+  return { id = id, name = name }
+end
+
+local function normalize_blocked_track(args)
+  local id = trim(args.id)
+  local title = trim(args.title)
+  if title == "" then title = trim(args.name) end
+  local author = trim(args.author)
+  if id == "" and title ~= "" then id = "name:" .. norm(title) .. "|" .. norm(author) end
+  if id == "" then return nil end
+  return { id = id, title = title, author = author }
+end
+
+local function load_blocked()
+  if blocked_cache == nil then
+    local ok, v = pcall(jarvis.store.get, "blocked")
+    local artists, tracks = {}, {}
+    if ok and type(v) == "table" then
+      for _, a in ipairs(type(v.artists) == "table" and v.artists or {}) do
+        if type(a) == "table" then
+          local e = normalize_blocked_artist(a)
+          if e then artists[#artists + 1] = e end
+        end
+      end
+      for _, t in ipairs(type(v.tracks) == "table" and v.tracks or {}) do
+        if type(t) == "table" then
+          local e = normalize_blocked_track(t)
+          if e then tracks[#tracks + 1] = e end
+        end
+      end
+    end
+    blocked_cache = { artists = artists, tracks = tracks }
+  end
+  return blocked_cache
+end
+
+local function save_blocked(b)
+  blocked_cache = b
+  jarvis.store.set("blocked", b)
+end
+
+local function artist_blocked(author, blocked)
+  local an = norm(blocked and blocked.name or "")
+  if an == "" then return false end
+  local raw = tostring(author or "")
+  if norm(raw) == an then return true end
+  for part in raw:gmatch("[^,;/&]+") do
+    if norm(part) == an then return true end
+  end
+  return false
+end
+
+local function track_blocked(track, b)
+  if type(track) ~= "table" or trim(track.ID) == "" then return false end
+  b = b or load_blocked()
+  for _, t in ipairs(b.tracks) do
+    if t.id ~= "" and t.id == track.ID then return true end
+    if norm(t.title) ~= "" and norm(t.title) == norm(track.Title)
+        and (norm(t.author) == "" or norm(t.author) == norm(track.Author)) then
+      return true
+    end
+  end
+  for _, a in ipairs(b.artists) do
+    if artist_blocked(track.Author, a) then return true end
+  end
+  return false
+end
+
+local function filter_blocked(tracks)
+  local b = load_blocked()
+  if #b.tracks == 0 and #b.artists == 0 then return tracks end
+  local out = {}
+  for _, t in ipairs(tracks) do
+    if not track_blocked(t, b) then out[#out + 1] = t end
+  end
+  return out
+end
+
+local function blocked_view()
+  local b = load_blocked()
+  local artists, tracks = {}, {}
+  for _, a in ipairs(b.artists) do
+    artists[#artists + 1] = { id = a.id, name = a.name }
+  end
+  for _, t in ipairs(b.tracks) do
+    tracks[#tracks + 1] = { id = t.id, title = t.title, author = t.author }
+  end
+  return { artists = arr(artists), tracks = arr(tracks) }
+end
+
+local function update_recommendation(add, args)
+  local kind = trim(args.kind)
+  if kind ~= "track" and kind ~= "artist" then error("Укажите трек или исполнителя") end
+  local b = load_blocked()
+  local changed = false
+  if kind == "artist" then
+    local incoming = {}
+    if type(args.artists) == "table" and #args.artists > 0 then
+      for _, a in ipairs(args.artists) do
+        if type(a) == "table" then
+          local e = normalize_blocked_artist(a)
+          if e then incoming[#incoming + 1] = e end
+        end
+      end
+    else
+      local e = normalize_blocked_artist({ id = args.id, name = args.name })
+      if not e and add then error("Не указан исполнитель") end
+      if e then incoming[#incoming + 1] = e end
+    end
+    if add then
+      for _, e in ipairs(incoming) do
+        local dup = false
+        for _, old in ipairs(b.artists) do
+          if (e.id ~= "" and old.id == e.id)
+              or (e.name ~= "" and norm(old.name) == norm(e.name)) then
+            dup = true
+            break
+          end
+        end
+        if not dup then
+          b.artists[#b.artists + 1] = e
+          changed = true
+        end
+      end
+    else
+      local out = {}
+      for _, old in ipairs(b.artists) do
+        local hit = false
+        for _, e in ipairs(incoming) do
+          if (e.id ~= "" and e.id == old.id)
+              or (e.name ~= "" and norm(old.name) == norm(e.name)) then
+            hit = true
+            break
+          end
+        end
+        if hit then changed = true else out[#out + 1] = old end
+      end
+      b.artists = out
+    end
+  else
+    local e = normalize_blocked_track(args)
+    if add then
+      if not e then error("Не указан трек") end
+      local dup = false
+      for _, old in ipairs(b.tracks) do
+        if old.id == e.id or (e.title ~= "" and norm(old.title) == norm(e.title)
+            and norm(old.author or "") == norm(e.author or "")) then
+          dup = true
+          break
+        end
+      end
+      if not dup then
+        b.tracks[#b.tracks + 1] = e
+        changed = true
+      end
+    else
+      local out = {}
+      for _, old in ipairs(b.tracks) do
+        local hit = false
+        if e then
+          if old.id == e.id then hit = true end
+          if e.title ~= "" and norm(old.title) == norm(e.title)
+              and (e.author == "" or norm(old.author or "") == norm(e.author)) then
+            hit = true
+          end
+        end
+        if hit then changed = true else out[#out + 1] = old end
+      end
+      b.tracks = out
+    end
+  end
+  if changed then save_blocked(b) end
+  return changed
 end
 
 local function active_creds()
@@ -257,6 +441,48 @@ local function api_album(id)
   }
 end
 
+local function api_starred(creds)
+  local root = api("getStarred2", "", creds or active_creds())
+  return map_tracks(root.starred2 and root.starred2.song)
+end
+
+local function api_newest_albums(size)
+  local root = api("getAlbumList2", "type=newest&size=" .. tostring(size or 20), default_creds())
+  local out = {}
+  for _, a in ipairs(as_list(root.albumList2 and root.albumList2.album)) do
+    if type(a) == "table" and a.id ~= nil then
+      local id = tostring(a.id)
+      out[#out + 1] = {
+        ID = id,
+        Title = tostring(a.name or "Без названия"),
+        Author = tostring(a.artist or ""),
+        Thumb = art_url(tostring(a.coverArt or id)),
+        Count = tostring(a.songCount or 0),
+      }
+    end
+  end
+  return out
+end
+
+local function api_artists()
+  local root = api("getArtists", "", default_creds())
+  local out = {}
+  for _, ix in ipairs(as_list(type(root.artists) == "table" and root.artists.index or nil)) do
+    for _, a in ipairs(as_list(type(ix) == "table" and ix.artist or nil)) do
+      if type(a) == "table" and a.id ~= nil then
+        local id = tostring(a.id)
+        out[#out + 1] = {
+          ID = id,
+          Title = tostring(a.name or "Без имени"),
+          Thumb = art_url(id),
+          Count = tostring(a.albumCount or 0),
+        }
+      end
+    end
+  end
+  return out
+end
+
 local function record_history(tr)
   if tr.ID == "" then return end
   for i, t in ipairs(state.history) do
@@ -347,6 +573,7 @@ local function build_snapshot()
     link = active and tr.Url or "",
     pos = active and (state.pos or 0) or 0,
     dur = dur,
+    live = false,
     next = arr(next_list),
     queue = #state.queue,
     wave = false,
@@ -357,6 +584,7 @@ local function build_snapshot()
     liked = active and tr.ID ~= "" and (state.liked_ids[tr.ID] == true) or false,
     can_like = true,
     liked_ids = arr(liked_list),
+    blocked = blocked_view(),
     history = arr(hist),
     error = state.error,
   }
@@ -385,6 +613,7 @@ local function halt(pause)
     state.queue = {}
     state.played = {}
     state.playlist = false
+    state.shuffle_saved = nil
   end
   if not pause then
     state.error = ""
@@ -543,6 +772,7 @@ local function begin_batch(tracks, playlist_mode)
   if not first then error("Список треков пуст") end
   state.played = {}
   state.queue = {}
+  state.shuffle_saved = nil
   for _, t in ipairs(tracks) do
     state.queue[#state.queue + 1] = t
   end
@@ -562,6 +792,8 @@ local WAVE_QUERIES = {
   ["включи музыку"] = true,
   ["что-нибудь"] = true,
   ["музычку"] = true,
+  ["моя волна"] = true,
+  ["популярные музыкальные хиты"] = true,
   ["play some music"] = true,
 }
 
@@ -587,8 +819,8 @@ local function is_generic_query(q)
 end
 
 local function play_random()
-  local tracks = api_random(50)
-  if #tracks == 0 then error("В библиотеке Navidrome нет треков") end
+  local tracks = filter_blocked(api_random(50))
+  if #tracks == 0 then error("В библиотеке Navidrome нет треков (или все исключены из рекомендаций)") end
   shuffle_list(tracks)
   return begin_batch(tracks, false)
 end
@@ -598,9 +830,10 @@ local function refill_similar(current_id, queue_ids)
   for _, id in ipairs(queue_ids or {}) do
     seen[tostring(id)] = true
   end
+  local b = load_blocked()
   local out = {}
   for _, t in ipairs(api_similar(current_id, 10)) do
-    if not seen[t.ID] then
+    if not seen[t.ID] and not track_blocked(t, b) then
       seen[t.ID] = true
       out[#out + 1] = t
     end
@@ -619,8 +852,12 @@ local function advance_next(skip_feedback)
     end
   end
   if #state.queue > 0 then
-    local nxt = table.remove(state.queue, 1)
-    return start_track(nxt, 0)
+    while #state.queue > 0 do
+      local nxt = table.remove(state.queue, 1)
+      if state.playlist or not track_blocked(nxt) then
+        return start_track(nxt, 0)
+      end
+    end
   end
   if state.playlist then
     halt(false)
@@ -645,7 +882,7 @@ local function advance_next(skip_feedback)
       for _, t in ipairs(tracks) do
         if t.ID ~= cur_id then filtered[#filtered + 1] = t end
       end
-      tracks = filtered
+      tracks = filter_blocked(filtered)
       shuffle_list(tracks)
     end
     if #tracks > 0 then
@@ -781,7 +1018,7 @@ function music(req)
     return ok_reply(build_snapshot())
   elseif op == "play" then
     local q = trim(args.query)
-    if is_generic_query(q) then
+    if args.autoplay == true or is_generic_query(q) then
       local pls = api_playlists()
       local found = pick_wave_playlist(pls)
       if not found and is_playlist_query(q) then
@@ -792,7 +1029,7 @@ function music(req)
       if found then
         local pl = api_playlist(found.ID)
         if #pl.tracks > 0 then
-          local tr = start_playlist(pl)
+          local tr = start_playlist(pl, args.shuffle)
           if is_playlist_query(q) and pl.title ~= "" then
             local reply = {}
             for k, v in pairs(tr) do reply[k] = v end
@@ -810,6 +1047,7 @@ function music(req)
     if #tracks == 0 then
       error("Ничего не нашёл в Navidrome по запросу «" .. q .. "»")
     end
+    if args.shuffle == true then shuffle_list(tracks) end
     local tr = begin_batch(tracks, true)
     return ok_reply(tr)
   elseif op == "propose" then
@@ -847,7 +1085,61 @@ function music(req)
     start_track(tr, 0)
     return ok_reply(tr)
   elseif op == "play_liked" then
-    error("Не поддерживается")
+    local tracks = api_starred(active_creds())
+    if #tracks == 0 then error("В избранном пусто") end
+    local from = math.floor(tonumber(args.index) or 0) + 1
+    if from < 1 or from > #tracks then from = 1 end
+    local ordered = {}
+    for i = from, #tracks do ordered[#ordered + 1] = tracks[i] end
+    for i = 1, from - 1 do ordered[#ordered + 1] = tracks[i] end
+    tracks = ordered
+    if args.shuffle == true then shuffle_list(tracks) end
+    while #tracks > 50 do table.remove(tracks) end
+    if args.queue == true and is_active() then
+      for _, t in ipairs(tracks) do state.queue[#state.queue + 1] = t end
+      return ok_reply({ track = tracks[1], queued = true })
+    end
+    local tr = begin_batch(tracks, true)
+    return ok_reply(tr)
+  elseif op == "shuffle" then
+    local on = args.on
+    if on == nil then on = true end
+    if on == true then
+      if not state.shuffle_saved then
+        local copy = {}
+        for i, t in ipairs(state.queue) do copy[i] = t end
+        state.shuffle_saved = copy
+      end
+      shuffle_list(state.queue)
+      return ok_reply(true)
+    end
+    if state.shuffle_saved then
+      local remaining, used = {}, {}
+      for _, old in ipairs(state.shuffle_saved) do
+        for i, cur in ipairs(state.queue) do
+          if not used[i] and cur.ID == old.ID then
+            remaining[#remaining + 1] = cur
+            used[i] = true
+            break
+          end
+        end
+      end
+      for i, cur in ipairs(state.queue) do
+        if not used[i] then remaining[#remaining + 1] = cur end
+      end
+      state.queue = remaining
+      state.shuffle_saved = nil
+    end
+    return ok_reply(false)
+  elseif op == "dont_recommend" or op == "allow_recommend" then
+    local add = op == "dont_recommend"
+    local changed = update_recommendation(add, args)
+    if not add and not changed then error("В исключениях нет такой записи") end
+    if add and args.skip == true then
+      local ok, err = pcall(advance_next, true)
+      if not ok then jarvis.log("Navidrome: не удалось переключить после исключения: " .. tostring(err)) end
+    end
+    return ok_reply({ ok = true, kind = trim(args.kind) })
   elseif op == "play_playlist" then
     local pl = nil
     local id = trim(args.id)
@@ -932,7 +1224,7 @@ function music(req)
     local id = trim(args.id)
     if id == "" then id = state.track.ID end
     if id == "" then error("Нет активного трека") end
-    local liked = op == "like"
+    local liked = (op == "like") and args.liked ~= false
     api(liked and "star" or "unstar", "id=" .. jarvis.urlencode(id), active_creds())
     state.liked_ids[id] = liked or nil
     return ok_reply({ id = id, liked = liked })
@@ -956,10 +1248,18 @@ function music(req)
     return ok_reply({ items = arr(items) })
   elseif op == "library" then
     local pls = api_playlists()
-    return ok_reply({ playlists = arr(pls), items = arr(pls), albums = arr({}), artists = arr({}) })
+    local ok, albums = pcall(api_newest_albums, 20)
+    if not ok then albums = {} end
+    local ok2, artists = pcall(api_artists)
+    if not ok2 then artists = {} end
+    return ok_reply({ playlists = arr(pls), items = arr(pls), albums = arr(albums), artists = arr(artists) })
   elseif op == "playlist_tracks" or op == "playlist_items" then
     local id = trim(args.id)
     if id == "" then error("Не указан id плейлиста") end
+    if id == "liked" then
+      local tracks = api_starred(active_creds())
+      return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = "Избранное" })
+    end
     local pl = api_playlist(id)
     local tracks = pl.tracks
     return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = pl.title })
@@ -984,6 +1284,7 @@ function music(req)
     end
   elseif op == "queue_clear" then
     state.queue = {}
+    state.shuffle_saved = nil
     return ok_reply(build_snapshot())
   else
     error("Операция не поддерживается: " .. op)

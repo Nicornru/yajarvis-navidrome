@@ -1,12 +1,15 @@
 {
   "id": "navidrome",
   "name": "Navidrome",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Музыка из вашей библиотеки Navidrome (Subsonic API). «Включи музыку» — случайные треки, «включи <исполнитель или трек>» — поиск по библиотеке.",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
   "category": "media",
+  "types": [
+    "music"
+  ],
   "icon": "music",
   "provides": [
     "music",
@@ -24,8 +27,12 @@
     "10.0.0.0/8",
     "172.16.0.0/12"
   ],
+  "network_allow_from_settings": [
+    "url"
+  ],
   "author": "Nicornru",
-  "min_core": "0.11.3",
+  "homepage": "https://github.com/Nicornru/yajarvis-navidrome",
+  "min_core": "0.11.10",
   "actions": [
     {
       "id": "bind-user",
@@ -43,7 +50,7 @@
       "type": "text",
       "default": "",
       "required": true,
-      "hint": "Например, http://IP-адрес:4533 (только IP-адрес, DNS-имена не поддерживаются)"
+      "hint": "Например, http://IP-адрес:4533 или https://music.example.com (с 0.11.10 адрес из этого поля разрешается автоматически)"
     },
     {
       "key": "username",
